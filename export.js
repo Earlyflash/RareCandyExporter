@@ -430,6 +430,55 @@ async function signIn(page, { portfolioUrl, headful, cookiesPath }) {
 // quantity instead of the portfolio grid's summed total). Rows with no
 // readable breakdown are left untouched. Requires the page to already be
 // signed in as the profile owner.
+// How many times to load one card's page before giving up on the export.
+const CARD_PAGE_TRIES = 3;
+
+// True for the errors Puppeteer throws when the page loads a new document
+// while a script is running in the old one. rarecandy.com's card pages
+// sometimes do that on their own a moment after loading (a redirect or
+// reload in the site's code), even headless with nobody at the browser:
+// "Execution context was destroyed" at card 50 of 193 on 2026-11-29.
+function isNavigationRace(err) {
+  return /Execution context was destroyed|Cannot find context with specified id|detached Frame/i
+    .test(String(err && err.message));
+}
+
+// True for a card page that didn't load in time ("Navigation timeout of
+// 30000 ms exceeded", at card 9x of 193 on 2026-11-29); the next load
+// usually works.
+function isLoadTimeout(err) {
+  return /Navigation timeout/i.test(String(err && err.message));
+}
+
+// One M2a card's owned variants (see ownedVariantsInPage), loading its page
+// again if it doesn't load in time or changes document while being read.
+async function readOwnedVariants(page, url) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 });
+      try {
+        await page.waitForFunction(
+          () => document.body.innerText.includes('In Your Collection'),
+          { timeout: 15000 }
+        );
+      } catch (err) {
+        if (isNavigationRace(err)) throw err;
+        // Otherwise fall through — ownedVariantsInPage() below will return
+        // null and the row is left as-is rather than aborting the whole
+        // export over one card.
+      }
+      await new Promise((r) => setTimeout(r, 300));
+      return await page.evaluate(ownedVariantsInPage);
+    } catch (err) {
+      const race = isNavigationRace(err);
+      if (!(race || isLoadTimeout(err)) || attempt >= CARD_PAGE_TRIES) throw err;
+      console.log(`  ...${url} ${race ? 'changed page while being read' : 'took too long to load'}; ` +
+                  `loading it again (try ${attempt + 1} of ${CARD_PAGE_TRIES})`);
+      await new Promise((r) => setTimeout(r, 2000));
+    }
+  }
+}
+
 async function enrichM2aVariants(page, rows, { onProgress } = {}) {
   const targets = rows.filter(isM2aBaseSetCard);
   const expandedByHref = new Map();
@@ -437,19 +486,7 @@ async function enrichM2aVariants(page, rows, { onProgress } = {}) {
   for (let i = 0; i < targets.length; i++) {
     const row = targets[i];
     const url = new URL(row.href, 'https://rarecandy.com').toString();
-    await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 });
-    try {
-      await page.waitForFunction(
-        () => document.body.innerText.includes('In Your Collection'),
-        { timeout: 15000 }
-      );
-    } catch {
-      // Fall through — ownedVariantsInPage() below will return null and the
-      // row is left as-is rather than aborting the whole export over one card.
-    }
-    await new Promise((r) => setTimeout(r, 300));
-
-    const entries = await page.evaluate(ownedVariantsInPage);
+    const entries = await readOwnedVariants(page, url);
     if (entries && entries.length > 0) {
       expandedByHref.set(row.href, entries.map((e) => ({
         ...row,
