@@ -116,9 +116,12 @@ function scrollProgressInPage() {
   const links = Array.from(document.querySelectorAll('a[href]')).filter((a) => isCardLinkInPage(a.getAttribute('href')));
   let qty = 0;
   for (const a of links) {
-    const lines = a.innerText.split('\n').filter((l) => l.length > 0);
-    const q = parseInt(lines[4] || '1', 10);
-    qty += Number.isFinite(q) ? q : 1;
+    // The quantity is the tile's last line when there is one; reading it by
+    // position breaks whenever the site adds or drops a line (e.g. the "·"
+    // separator before the card number), so match it by shape instead.
+    const lines = a.innerText.split('\n').map((l) => l.trim()).filter((l) => l.length > 0);
+    const last = lines[lines.length - 1] || '';
+    qty += /^\d+$/.test(last) && lines.length > 1 ? parseInt(last, 10) : 1;
   }
   return { count: links.length, qty };
 }
@@ -227,6 +230,12 @@ function parseCardEntry(lines) {
   // by fixed index would then silently misassign the set name into the
   // price column (or similar), so match each line by shape instead and
   // consume it from the front only when found.
+  //
+  // Since late November 2026 the tile also puts a lone "·" line between the
+  // set name and the "#Number Rarity" line. Separator-only lines carry no
+  // data, so drop them first rather than letting one be read as the number
+  // or the quantity.
+  lines = lines.map((l) => l.trim()).filter((l) => l.length > 0 && !/^[·•|\-–—]+$/.test(l));
   const name = lines[0];
   const rest = lines.slice(1);
 
