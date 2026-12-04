@@ -254,6 +254,13 @@ function parseCardEntry(lines) {
     rarity = m ? m[2] : '';
   }
 
+  // Since early December 2026 the rarity ("P", "SAR", ...) is its own line
+  // after "#Number" rather than sharing it. The quantity is always a bare
+  // number, so a non-numeric line here is the rarity, not the quantity.
+  if (!rarity && rest[0] && !/^\d+$/.test(rest[0])) {
+    rarity = rest.shift();
+  }
+
   const qty = rest.shift() || '1';
 
   return { name, setName, cardNumber, rarity, quantity: qty, price };
