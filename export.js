@@ -222,46 +222,55 @@ function parseDeclaredTotal(text) {
 }
 
 function parseCardEntry(lines) {
-  // Usual shape: [Name, "$Price", SetName, "#Number[ Rarity]", Quantity].
-  // But the $Price and "#Number Rarity" lines are each individually
-  // optional — untracked cards (e.g. some basic Energy cards) render tiles
-  // without a market price and/or without a number/rarity badge at all, and
-  // when that happens every later line shifts left by one. Reading fields
-  // by fixed index would then silently misassign the set name into the
-  // price column (or similar), so match each line by shape instead and
-  // consume it from the front only when found.
+  // A tile's lines change order whenever rarecandy.com restyles its cards:
+  // until December 2026 they were
+  //   [Name, $Price, SetName, "·", "#Number[ Rarity]", Rarity, Quantity]
+  // and since 5 December 2026 they are
+  //   [Name, "#Number", Rarity, SetName, $Price, Quantity].
+  // Most lines are optional too: untracked cards (e.g. basic Energy) have no
+  // number or rarity and may show "N/A" for the price, and sealed products
+  // have only a name, set, price and quantity. So read every line by its
+  // shape rather than its position: the name is first, the quantity is the
+  // last line when it's a bare number, the price starts with "$" (or is
+  // "N/A"), the number starts with "#". Of the lines left, the rarity is the
+  // one right after the number (both layouts put it there) when there are two;
+  // a lone one left over is the set.
   //
-  // Since late November 2026 the tile also puts a lone "·" line between the
-  // set name and the "#Number Rarity" line. Separator-only lines carry no
-  // data, so drop them first rather than letting one be read as the number
-  // or the quantity.
+  // Separator-only lines ("·") carry no data, so drop them first.
   lines = lines.map((l) => l.trim()).filter((l) => l.length > 0 && !/^[·•|\-–—]+$/.test(l));
-  const name = lines[0];
+  const name = lines[0] || '';
   const rest = lines.slice(1);
 
-  let price = '';
-  if (rest[0] && rest[0].startsWith('$')) {
-    price = rest.shift().replace('$', '').trim();
+  let qty = '1';
+  if (rest.length > 0 && /^\d+$/.test(rest[rest.length - 1])) {
+    qty = rest.pop();
   }
 
-  const setName = rest.shift() || '';
-
+  let price = '';
   let cardNumber = '';
   let rarity = '';
-  if (rest[0] && rest[0].startsWith('#')) {
-    const m = rest.shift().match(/^#(\S+)\s*(\S*)$/);
-    cardNumber = m ? m[1] : '';
-    rarity = m ? m[2] : '';
+  let numberAt = -1;
+  const others = [];
+  for (const line of rest) {
+    if (line.startsWith('$')) {
+      price = line.replace('$', '').replace(/,/g, '').trim();
+    } else if (/^N\/?A$/i.test(line)) {
+      // No market price.
+    } else if (line.startsWith('#') && numberAt < 0) {
+      const m = line.match(/^#(\S+)\s*(\S*)$/);
+      cardNumber = m ? m[1] : line.slice(1).trim();
+      rarity = m ? m[2] : '';
+      numberAt = others.length;
+    } else {
+      others.push(line);
+    }
   }
 
-  // Since early December 2026 the rarity ("P", "SAR", ...) is its own line
-  // after "#Number" rather than sharing it. The quantity is always a bare
-  // number, so a non-numeric line here is the rarity, not the quantity.
-  if (!rarity && rest[0] && !/^\d+$/.test(rest[0])) {
-    rarity = rest.shift();
+  let setName = '';
+  if (!rarity && numberAt >= 0 && others.length >= 2 && numberAt < others.length) {
+    rarity = others.splice(numberAt, 1)[0];
   }
-
-  const qty = rest.shift() || '1';
+  setName = others.join(' ').trim();
 
   return { name, setName, cardNumber, rarity, quantity: qty, price };
 }
