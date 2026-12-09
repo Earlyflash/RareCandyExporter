@@ -113,7 +113,15 @@ function scrollProgressInPage() {
     }
   }
   window.scrollTo(0, document.body.scrollHeight);
-  const links = Array.from(document.querySelectorAll('a[href]')).filter((a) => isCardLinkInPage(a.getAttribute('href')));
+  // A card can show up twice while the grid loads (see extractCards), so
+  // count each card link once.
+  const seen = new Set();
+  const links = Array.from(document.querySelectorAll('a[href]')).filter((a) => {
+    const href = a.getAttribute('href');
+    if (!isCardLinkInPage(href) || seen.has(href)) return false;
+    seen.add(href);
+    return true;
+  });
   let qty = 0;
   for (const a of links) {
     // The quantity is the tile's last line when there is one; reading it by
@@ -177,7 +185,7 @@ async function autoScrollUntilStable(page, { maxIterations = 600, stableRounds =
 }
 
 async function extractCards(page) {
-  return page.evaluate(() => {
+  const { duplicates, cards } = await page.evaluate(() => {
     function isCardLinkInPage(href) {
       try {
         const u = new URL(href, 'https://rarecandy.com');
@@ -187,16 +195,30 @@ async function extractCards(page) {
         return false;
       }
     }
-    const links = Array.from(document.querySelectorAll('a[href]')).filter((a) => isCardLinkInPage(a.getAttribute('href')));
-    return links.map((a) => {
+    // The grid loads in pages ordered by price, so when prices update while
+    // it loads a card can move across a page boundary and be shown twice
+    // (each tile already sums every copy of its card). Keep its first tile
+    // only, or the total overshoots the header's and the export fails.
+    const seen = new Set();
+    let duplicates = 0;
+    const links = Array.from(document.querySelectorAll('a[href]')).filter((a) => {
+      const href = a.getAttribute('href');
+      if (!isCardLinkInPage(href)) return false;
+      if (seen.has(href)) { duplicates++; return false; }
+      seen.add(href);
+      return true;
+    });
+    return { duplicates, cards: links.map((a) => {
       const img = a.querySelector('img');
       return {
         href: a.getAttribute('href'),
         lines: a.innerText.split('\n').filter((l) => l.length > 0),
         imgSrc: img ? img.getAttribute('src') : null,
       };
-    });
+    }) };
   });
+  if (duplicates > 0) console.warn(`Skipped ${duplicates} card tile(s) shown twice.`);
+  return cards;
 }
 
 // Returns the profile header's "N cards" total as a { min, max } range, or
