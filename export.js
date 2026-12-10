@@ -354,38 +354,45 @@ function isLoggedInInPage() {
 // the portfolio grid — breaks owned copies down per finish/condition. Only
 // meaningful when the browser is signed in as the profile being exported;
 // callers are responsible for confirming that first.
+//
+// The panel reads, one line each (December 2026):
+//   In Your Collection / (3) / Owned /
+//   NM • Energy Reverse Holofoil / $0.97 / ea / 1 / ... / Total $1.93 /
+//   Market Value / ...price history dates like "9/11"...
+// Its lines are read by their shape, not their position, and reading stops
+// at the "Total" line: the page used to end the panel with "Market Price",
+// and when that became "Market Value" the old reader ran on into the price
+// history and counted its dates as copies (~90,000 cards on 2026-12-10).
+// Returns { entries, declared } where declared is the "(N)" copy count, or
+// null when the page has no such panel.
 function ownedVariantsInPage() {
   const text = document.body.innerText;
   const startMarker = 'In Your Collection';
-  const endMarker = 'Market Price';
   const startIdx = text.indexOf(startMarker);
   if (startIdx === -1) return null;
   const afterStart = text.slice(startIdx + startMarker.length);
-  const endIdx = afterStart.indexOf(endMarker);
+  const endIdx = afterStart.search(/Market (?:Value|Price)/);
   const section = endIdx === -1 ? afterStart : afterStart.slice(0, endIdx);
   const lines = section.split('\n').map((l) => l.trim()).filter(Boolean);
 
-  if (lines[0] === 'None collected!') return [];
+  if (lines.includes('None collected!')) return { entries: [], declared: 0 };
 
-  let i = 0;
-  if (/^\(\d+\)$/.test(lines[0])) i = 1; // leading "(2)" total-copies count
-
+  let declared = null;
   const entries = [];
-  while (i < lines.length && !/^Total\b/i.test(lines[i])) {
-    const conditionFinish = lines[i]; i++;
-    const priceRaw = lines[i]; i++;
-    if (lines[i] === 'ea') i++;
-    const qtyRaw = lines[i]; i++;
-
-    const m = conditionFinish.match(/^(\S+)\s*•\s*(.+)$/);
-    entries.push({
-      condition: m ? m[1] : '',
-      finish: m ? m[2] : conditionFinish,
-      price: (priceRaw || '').replace('$', '').trim(),
-      quantity: parseInt(qtyRaw, 10) || 1,
-    });
+  for (let i = 0; i < lines.length && !/^Total\b/i.test(lines[i]); i++) {
+    const count = lines[i].match(/^\((\d+)\)$/);
+    if (count && declared == null) { declared = parseInt(count[1], 10); continue; }
+    const m = lines[i].match(/^(\S+)\s*•\s*(.+)$/);
+    if (!m) continue; // "Owned" and any other heading
+    const entry = { condition: m[1], finish: m[2], price: '', quantity: 1 };
+    let j = i + 1;
+    if (/^\$/.test(lines[j] || '')) { entry.price = lines[j].replace('$', '').replace(/,/g, '').trim(); j++; }
+    if (lines[j] === 'ea') j++;
+    if (/^\d+$/.test(lines[j] || '')) { entry.quantity = parseInt(lines[j], 10); j++; }
+    entries.push(entry);
+    i = j - 1;
   }
-  return entries;
+  return { entries, declared };
 }
 
 function loadCookiesFile(file) {
@@ -524,7 +531,17 @@ async function enrichM2aVariants(page, rows, { onProgress } = {}) {
   for (let i = 0; i < targets.length; i++) {
     const row = targets[i];
     const url = new URL(row.href, 'https://rarecandy.com').toString();
-    const entries = await readOwnedVariants(page, url);
+    const owned = await readOwnedVariants(page, url);
+    const entries = owned && owned.entries;
+    if (owned && owned.declared != null) {
+      const read = entries.reduce((s, e) => s + e.quantity, 0);
+      if (read !== owned.declared) {
+        throw new Error(
+          `${url} says ${owned.declared} cop${owned.declared === 1 ? 'y' : 'ies'} in "In Your Collection", ` +
+          `but its finishes add up to ${read}. The card page's layout may have changed. Nothing was written.`
+        );
+      }
+    }
     if (entries && entries.length > 0) {
       expandedByHref.set(row.href, entries.map((e) => ({
         ...row,
