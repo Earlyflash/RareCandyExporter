@@ -407,6 +407,77 @@ function saveCookiesFile(file, cookies) {
   fs.writeFileSync(file, JSON.stringify(cookies, null, 2));
 }
 
+// rarecandy.com's login token lasts 7 days, and its cookie disappears with it,
+// so a session that's only reused needs a new --headful login every week.
+// The site's own code swaps it for a new 7-day one with this request, which
+// needs the refresh token (30 days from logging in) and the old login token
+// both still there: without the latter it answers 401. Renewing on every run
+// keeps the login going between runs less than a week apart.
+const REFRESH_URL = 'https://auth.rarecandy.com/refresh';
+const AUTH_COOKIE = 'auth_token_prod';
+const REFRESH_COOKIE = 'refresh_token_prod';
+
+// `cookies` with every cookie a response's Set-Cookie headers set updated.
+function applySetCookies(cookies, setCookies, now = Date.now() / 1000) {
+  const updated = cookies.map((c) => ({ ...c }));
+  for (const header of setCookies) {
+    const [pair, ...attrs] = header.split(';').map((s) => s.trim());
+    const eq = pair.indexOf('=');
+    const name = pair.slice(0, eq);
+    const value = pair.slice(eq + 1);
+    if (eq < 1 || !value) continue;
+    const attr = (key) => {
+      const found = attrs.find((a) => a.toLowerCase().startsWith(`${key}=`));
+      return found && found.slice(key.length + 1);
+    };
+    const maxAge = parseInt(attr('max-age'), 10);
+    const expires = Number.isNaN(maxAge) ? Date.parse(attr('expires')) / 1000 : now + maxAge;
+    for (const c of updated) {
+      // The site's cookies are for ".rarecandy.com"; leave a same-named
+      // one for a single host alone.
+      if (c.name !== name || !c.domain.startsWith('.')) continue;
+      c.value = value;
+      c.size = name.length + value.length;
+      if (!Number.isNaN(expires)) c.expires = expires;
+    }
+  }
+  return updated;
+}
+
+// Renews the saved login and saves it straight away, so a new refresh token
+// isn't lost if the export fails later. Returns the cookies to use: the
+// saved ones unchanged if it couldn't be renewed, as they may still work.
+async function renewLogin(cookies, cookiesPath) {
+  const now = Date.now() / 1000;
+  const live = cookies.filter((c) => c.domain === '.rarecandy.com' && !(c.expires > 0 && c.expires <= now));
+  if (![AUTH_COOKIE, REFRESH_COOKIE].every((name) => live.some((c) => c.name === name))) {
+    console.warn('The saved rarecandy.com login has expired, so it can\'t be renewed.');
+    return cookies;
+  }
+  try {
+    const res = await fetch(REFRESH_URL, {
+      method: 'POST',
+      headers: {
+        'X-Refresh-Request': '1',
+        Origin: 'https://rarecandy.com',
+        Cookie: live.map((c) => `${c.name}=${c.value}`).join('; '),
+      },
+      signal: AbortSignal.timeout(30000),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const setCookies = res.headers.getSetCookie();
+    if (!setCookies.some((h) => h.startsWith(`${AUTH_COOKIE}=`))) throw new Error('no new login token in the reply');
+    const renewed = applySetCookies(cookies, setCookies);
+    saveCookiesFile(cookiesPath, renewed);
+    const until = renewed.find((c) => c.name === AUTH_COOKIE && c.domain.startsWith('.')).expires;
+    console.log(`Renewed the rarecandy.com login, now good until ${new Date(until * 1000).toISOString().slice(0, 10)}.`);
+    return renewed;
+  } catch (err) {
+    console.warn(`Couldn't renew the rarecandy.com login (${err.message}); using it as it is.`);
+    return cookies;
+  }
+}
+
 function waitForEnter(promptText) {
   return new Promise((resolve) => {
     const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
@@ -451,7 +522,7 @@ async function checkSignedIn(page, cardUrl) {
 // navigating the scrape page away mid-scroll). Returns whether it succeeded.
 async function signIn(page, { portfolioUrl, headful, cookiesPath }) {
   const savedCookies = loadCookiesFile(cookiesPath);
-  if (savedCookies) await page.setCookie(...savedCookies);
+  if (savedCookies) await page.setCookie(...await renewLogin(savedCookies, cookiesPath));
 
   const cardUrl = await firstCardUrl(page, portfolioUrl);
   let loggedIn = await checkSignedIn(page, cardUrl);

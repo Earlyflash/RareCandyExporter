@@ -102,7 +102,10 @@ until it finishes. The tool then visits each owned M2a base-set card's page,
 reads its finish breakdown, and writes one CSV row per finish (with the
 correct per-unit price and quantity, splitting the old aggregated row).
 The login session is cached in `.rarecandy-session.json`, so subsequent
-runs — even without `--headful` — reuse it until it expires.
+runs — even without `--headful` — reuse it. The login lasts 7 days, and each
+`--m2a-variants` run renews it for another 7, so it only needs doing again
+after a week without a run, or if rarecandy.com stops renewing it (its
+refresh token is dated to last 30 days from logging in).
 
 ## Output format
 
