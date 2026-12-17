@@ -702,6 +702,155 @@ function toPulseTcgCsv(rows, fallbackLanguage) {
   return lines.join('\n') + '\n';
 }
 
+// The orders to load the grid in: the site's own (owned value, high to low)
+// first, then others if cards are missing from it. The grid is fetched as
+// numbered pages of 25, so when the order shifts between pages (e.g. while
+// prices update overnight) some cards come on two pages and others on none.
+// Loading it again in the same order can miss the same cards for as long as
+// that lasts, but orders that don't depend on price don't.
+const GRID_SORTS = [null, 'name:asc', 'setSortOrder:asc'];
+
+// rarecandy.com answers 429 for a while after too many requests, and a page
+// loaded then comes up empty, so wait this long before loading it again.
+const RELOAD_WAIT_MS = 45000;
+
+const BLANK_GIF = Buffer.from('R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==', 'base64');
+
+// Stops the page downloading every card's picture and preloading the cards'
+// own pages: thousands of requests that get us rate limited, for things the
+// export doesn't read (only the pictures' addresses, which stay in the
+// page). With `sort`, also makes it ask for its portfolio grid in that order.
+async function interceptRequests(page, sort) {
+  await page.setRequestInterception(true);
+  page.on('request', (req) => {
+    if (req.resourceType() === 'image' || /\/_next\/image\b/.test(req.url())) {
+      // Answered, not aborted: a picture that fails to load loses its address,
+      // which is where each card's language is read from.
+      req.respond({ status: 200, contentType: 'image/gif', body: BLANK_GIF }).catch(() => {});
+      return;
+    }
+    if (/\/_next\/data\b/.test(req.url())) {
+      req.abort().catch(() => {});
+      return;
+    }
+    if (!sort) {
+      req.continue().catch(() => {});
+      return;
+    }
+    let postData;
+    try {
+      const body = JSON.parse(req.postData() || '');
+      if (/\bUserPortfolioProducts\b/.test(body.query)) {
+        const filter = body.variables.filter;
+        filter.facets = (filter.facets || []).filter((f) => f.field !== 'sortBy');
+        filter.facets.push({ field: 'sortBy', values: [sort] });
+        postData = JSON.stringify(body);
+      }
+    } catch {
+      // Not a GraphQL request: let it through as it is.
+    }
+    req.continue(postData ? { postData } : {}).catch(() => {});
+  });
+}
+
+// Loads the portfolio once in a new tab. Returns its card tiles and the
+// total number of cards it should have, as a { min, max } range: exact when
+// the profile's data was seen loading, else what the header's abbreviated
+// total can mean, or null if neither could be read.
+async function loadGrid(context, url, sort) {
+  const page = await context.newPage();
+  try {
+    await page.setViewport({ width: 1280, height: 1000 });
+    let exactTotal = null;
+    page.on('response', async (res) => {
+      if (!/\/graphql$/.test(res.url()) || !/totalItemCount/.test(res.request().postData() || '')) return;
+      try {
+        const total = (await res.json()).data.userProfile.portfolio.metadata.totalItemCount;
+        if (Number.isInteger(total)) exactTotal = total;
+      } catch {
+        // Not the profile's data after all; the header's total will do.
+      }
+    });
+    await interceptRequests(page, sort);
+    await page.goto(url, { waitUntil: 'networkidle2', timeout: 60000 });
+
+    try {
+      await page.waitForSelector('a[href]', { timeout: 15000 });
+    } catch {
+      throw new Error('Page did not render any content. The profile may not exist or the site may be down.');
+    }
+
+    // Give the initial batch of cards a moment to hydrate before scrolling.
+    await new Promise((r) => setTimeout(r, 1000));
+
+    // The total renders independently of the (lazy-loaded) card grid, so
+    // it's available early and gives the scroll loop a concrete target
+    // instead of just guessing "done" from a few seconds of no visible growth.
+    const total = exactTotal != null
+      ? { min: exactTotal, max: exactTotal } : await extractDeclaredTotal(page);
+
+    const count = await autoScrollUntilStable(page, {
+      targetQty: total && total.min,
+      targetMaxQty: total && total.max,
+    });
+    return { tiles: count > 0 ? await extractCards(page) : [], total };
+  } finally {
+    await page.close();
+  }
+}
+
+// Loads the portfolio grid, again in another order for as long as cards are
+// missing from it, and puts the tiles of every load together.
+async function scrapePortfolio(context, url) {
+  const byHref = new Map();
+  let declaredTotal = null;
+  let lastError = null;
+  for (const [i, sort] of GRID_SORTS.entries()) {
+    try {
+      const { tiles, total } = await loadGrid(context, url, sort);
+      for (const tile of tiles) if (!byHref.has(tile.href)) byHref.set(tile.href, tile);
+      declaredTotal = total || declaredTotal;
+    } catch (err) {
+      lastError = err;
+      console.warn(`Loading the portfolio failed: ${err.message}`);
+    }
+    const qty = [...byHref.values()]
+      .reduce((s, t) => s + (parseInt(parseCardEntry(t.lines).quantity, 10) || 0), 0);
+    if (byHref.size > 0 && (declaredTotal == null || qty >= declaredTotal.min)) break;
+    if (i < GRID_SORTS.length - 1) {
+      console.warn(`Loaded ${qty} of ${declaredTotal ? declaredTotal.min : 'an unknown number of'} cards; ` +
+        `loading the portfolio again sorted by ${GRID_SORTS[i + 1]} to find the rest.`);
+      await new Promise((r) => setTimeout(r, RELOAD_WAIT_MS));
+    }
+  }
+  if (byHref.size === 0) {
+    throw lastError || new Error('No cards found. Check that the profile name is correct and its portfolio is public.');
+  }
+  if (declaredTotal == null) {
+    console.warn("Warning: couldn't read the profile's card total, so can't confirm every card loaded.");
+  }
+  // Checked before the slow per-card finishes are read, and again after.
+  const raw = [...byHref.values()];
+  checkTotal(raw.map((t) => parseCardEntry(t.lines)), declaredTotal);
+  return { raw, declaredTotal };
+}
+
+// A short count usually means the lazy-loaded grid stalled before every card
+// arrived. Writing that CSV would silently drop cards, so fail instead and
+// leave any previous export in place. Returns the rows' total quantity.
+function checkTotal(rows, declaredTotal) {
+  const summedQty = rows.reduce((s, r) => s + (parseInt(r.quantity, 10) || 0), 0);
+  if (declaredTotal != null && (summedQty < declaredTotal.min || summedQty > declaredTotal.max)) {
+    const declared = declaredTotal.min === declaredTotal.max
+      ? `${declaredTotal.min}` : `${declaredTotal.min}-${declaredTotal.max}`;
+    throw new Error(
+      `profile header reports ${declared} cards, but extracted rows sum to ${summedQty}. ` +
+      `The grid may not have finished loading, or the page layout may have changed. Nothing was written.`
+    );
+  }
+  return summedQty;
+}
+
 async function main() {
   const { profileOrUrl, outCsv, language, currency, headful, m2aVariants, cookiesFile } = parseArgs(process.argv);
   const url = buildPortfolioUrl(profileOrUrl);
@@ -729,37 +878,7 @@ async function main() {
     }
 
     const scrapeContext = await browser.createBrowserContext();
-    const page = await scrapeContext.newPage();
-    await page.setViewport({ width: 1280, height: 1000 });
-    await page.goto(url, { waitUntil: 'networkidle2', timeout: 60000 });
-
-    try {
-      await page.waitForSelector('a[href]', { timeout: 15000 });
-    } catch {
-      throw new Error('Page did not render any content. The profile may not exist or the site may be down.');
-    }
-
-    // Give the initial batch of cards a moment to hydrate before scrolling.
-    await new Promise((r) => setTimeout(r, 1000));
-
-    // The profile header's "N cards" total renders independently of the
-    // (lazy-loaded) card grid, so it's available early and gives the
-    // scroll loop a concrete target instead of just guessing "done" from
-    // a few seconds of no visible growth.
-    const declaredTotal = await extractDeclaredTotal(page);
-    if (declaredTotal == null) {
-      console.warn("Warning: couldn't read the profile header's card total, so can't confirm every card loaded.");
-    }
-
-    const finalCount = await autoScrollUntilStable(page, {
-      targetQty: declaredTotal && declaredTotal.min,
-      targetMaxQty: declaredTotal && declaredTotal.max,
-    });
-    if (finalCount === 0) {
-      throw new Error('No cards found. Check that the profile name is correct and its portfolio is public.');
-    }
-
-    const raw = await extractCards(page);
+    const { raw, declaredTotal } = await scrapePortfolio(scrapeContext, url);
     let rows = raw.map((r) => ({
       ...parseCardEntry(r.lines),
       href: r.href,
@@ -788,19 +907,7 @@ async function main() {
       }
     }
 
-    const summedQty = rows.reduce((s, r) => s + (parseInt(r.quantity, 10) || 0), 0);
-
-    if (declaredTotal != null && (summedQty < declaredTotal.min || summedQty > declaredTotal.max)) {
-      const declared = declaredTotal.min === declaredTotal.max
-        ? `${declaredTotal.min}` : `${declaredTotal.min}-${declaredTotal.max}`;
-      // A short count usually means the lazy-loaded grid stalled before every
-      // card arrived. Writing that CSV would silently drop cards, so fail
-      // instead and leave any previous export in place.
-      throw new Error(
-        `profile header reports ${declared} cards, but extracted rows sum to ${summedQty}. ` +
-        `The grid may not have finished loading, or the page layout may have changed. Nothing was written.`
-      );
-    }
+    const summedQty = checkTotal(rows, declaredTotal);
 
     if (currency !== 'USD') {
       console.log(`Converting Purchase Price from USD to ${currency}...`);
