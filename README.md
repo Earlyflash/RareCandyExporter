@@ -5,15 +5,27 @@ CSV formatted for import into PulseTCG.
 
 ## How it works
 
-The portfolio page renders its card grid client-side and only loads cards
-progressively as you scroll, so a plain HTTP fetch can't see the full
-collection. This tool drives headless Chrome (via [Puppeteer](https://pptr.dev/))
-to load the page, scroll until no new cards appear, and then extract every
-card tile from the rendered DOM.
+rarecandy.com's own pages load a profile's portfolio from the site's
+GraphQL API (`https://graph.rarecandy.com/graphql`), which answers for any
+public profile by username, with no login. The tool asks it for two lists:
 
-It cross-checks the number of cards it extracted against the "N cards" total
-shown in the profile header and prints a warning if they don't match — a
-sign the site's layout has changed and the parser needs updating.
+- **`UserPortfolioProducts`**: what the portfolio grid shows, one result
+  per card with its total quantity and price.
+- **`SearchPortfolioItems`**: what a card page's "In Your Collection" panel
+  shows, one result per card, print finish and condition. This is how
+  MEGA Dream ex's reverse holos are told apart (see below).
+
+Each card's items have to add up to its quantity, and each list has to
+come to the total the API gives for it. If they don't, the lists are
+loaded again in another order and with smaller pages. If the API still
+fails, the tool falls back to scraping the portfolio page in headless
+Chrome (via [Puppeteer](https://pptr.dev/)): it scrolls until every card
+has loaded, reads the card tiles, and checks the count against the "N
+cards" total in the profile header. `--scrape` uses that method from the
+start.
+
+The whole export takes well under a minute through the API. Scraping
+takes several minutes, more with `--m2a-variants`.
 
 ## Installation
 
@@ -27,7 +39,7 @@ This also downloads a bundled Chromium build for Puppeteer (a one-time,
 ## Usage
 
 ```bash
-node export.js <profile-name-or-url> <output.csv> [--language <lang>] [--currency <code>] [--headful] [--m2a-variants] [--cookies <file>]
+node export.js <profile-name-or-url> <output.csv> [--language <lang>] [--currency <code>] [--headful] [--m2a-variants] [--cookies <file>] [--scrape]
 ```
 
 Examples:
@@ -37,7 +49,7 @@ node export.js Earlyflash earlyflash.csv
 node export.js https://rarecandy.com/profile/Earlyflash?tab=portfolio earlyflash.csv
 node export.js Earlyflash earlyflash.csv --language English
 node export.js Earlyflash earlyflash.csv --currency GBP
-node export.js Earlyflash earlyflash.csv --m2a-variants --headful
+node export.js Earlyflash earlyflash.csv --m2a-variants
 ```
 
 ### Arguments
@@ -61,51 +73,55 @@ node export.js Earlyflash earlyflash.csv --m2a-variants --headful
   currency, in which case no conversion happens. Useful for import targets
   that assume the price column is in a specific currency (e.g. GBP) rather
   than always USD.
-- `--headful` — run with a visible browser window instead of headless.
-  Useful for debugging if an export fails or looks wrong, and required the
-  first time you use `--m2a-variants` (see below) so you can log in.
-- `--m2a-variants` (optional, off by default) — enriches MEGA Dream ex
-  (Japanese set code M2a) cards numbered #1–193 with their actual owned
-  print finish. See [MEGA Dream ex variants](#mega-dream-ex-m2a-variants)
-  below — this is a plain CLI flag, so it works the same on any OS and
-  doesn't need Claude or any other tool to drive it.
-- `--cookies <file>` — where the login session for `--m2a-variants` is
-  cached. Defaults to `.rarecandy-session.json` in the current directory
-  (already git-ignored).
+- `--headful` — run the browser with a visible window instead of headless,
+  when the portfolio is scraped (`--scrape`, or when the API fails). Useful
+  for debugging, and for signing in (see below).
+- `--m2a-variants` (optional, off by default) — gives MEGA Dream ex
+  (Japanese set code M2a) cards numbered #1–193 a row per owned print
+  finish. See [MEGA Dream ex variants](#mega-dream-ex-m2a-variants) below.
+- `--cookies <file>` — where the login session used when scraping with
+  `--m2a-variants` is cached. Defaults to `.rarecandy-session.json` in the
+  current directory (already git-ignored).
+- `--scrape` — skip the API and scrape the portfolio page in a browser,
+  the way the tool worked before it used the API.
 
 ## MEGA Dream ex (M2a) variants
 
-Every other set on rarecandy.com sells each card in a single print finish,
-so the portfolio grid's aggregated "qty N" tile is enough. MEGA Dream ex
-(M2a) is the exception: its base-set cards (#1–193) can exist as **Normal**,
-**Energy Reverse Holofoil**, and a card-specific "*something* Ball Reverse
-Holofoil" (e.g. Love Ball, Quick Ball, Friend Ball — it varies per card).
-Cards #194 onwards (SAR/S/etc. chase cards) only ever come in one finish, so
-they're excluded automatically.
+Most sets on rarecandy.com sell each card in a single print finish, so one
+row per card with its total quantity is enough. MEGA Dream ex (M2a) is the
+exception: its base-set cards (#1–193) can exist as **Normal**, **Energy
+Reverse Holofoil**, and a card-specific "*something* Ball Reverse
+Holofoil" (e.g. Love Ball, Quick Ball, Friend Ball, or Rocket; it varies
+per card). Cards #194 onwards (SAR/S/etc. chase cards) only ever come in
+one finish, so they keep one row each.
 
-The portfolio grid never exposes which finish(es) you own for a given card
-— it just sums the total quantity across all of them into one tile. The
-only place that breakdown exists is the "In Your Collection" panel on each
-card's own page, and that panel only shows *your own* signed-in account's
-ownership, not the profile being viewed. So `--m2a-variants` requires
-signing in to rarecandy.com as the profile owner:
+With `--m2a-variants`, each owned M2a base-set card gets one row per finish
+and condition, with that finish's price each and its quantity, instead of
+one row for all its copies:
 
 ```bash
-node export.js Earlyflash earlyflash.csv --m2a-variants --headful
+node export.js Earlyflash earlyflash.csv --m2a-variants
+```
+
+Through the API that needs no login: `SearchPortfolioItems` lists every
+finish for anyone. Only when the tool falls back to scraping does it need
+one. The grid never shows finishes, so scraping reads them from the "In
+Your Collection" panel on each card's own page, which shows only the
+signed-in account's own cards, and so needs signing in to rarecandy.com as
+the profile owner. To sign in, run:
+
+```bash
+node export.js Earlyflash earlyflash.csv --m2a-variants --scrape --headful
 ```
 
 A visible browser window opens straight away, before any scraping starts;
 log in at your own pace (there's no timeout), then press Enter in the
-terminal to continue — or type `skip` to export without variant data. Once
-you're signed in, a second window scrapes the portfolio; leave both alone
-until it finishes. The tool then visits each owned M2a base-set card's page,
-reads its finish breakdown, and writes one CSV row per finish (with the
-correct per-unit price and quantity, splitting the old aggregated row).
-The login session is cached in `.rarecandy-session.json`, so subsequent
-runs — even without `--headful` — reuse it. The login lasts 7 days, and each
-`--m2a-variants` run renews it for another 7, so it only needs doing again
-after a week without a run, or if rarecandy.com stops renewing it (its
-refresh token is dated to last 30 days from logging in).
+terminal to continue — or type `skip` to export without variant data. The
+login session is cached in `.rarecandy-session.json`. It lasts 7 days, and
+every `--m2a-variants` run renews it for another 7, API or not, so it's
+still good if a later run has to scrape. It only needs doing again after a
+week without a run, or if rarecandy.com stops renewing it (its refresh
+token is dated to last 30 days from logging in).
 
 ## Output format
 
@@ -117,16 +133,18 @@ Product Name,Set Name,Purchase Date,Card Number,Language,Material/Finish,Grading
 
 Notes on specific columns:
 
-- **Language** is detected per card, not assumed uniform across a profile.
-  rarecandy.com's card images are proxied scrydex.com URLs that mark
-  non-English prints with a language code right before the card number
-  (e.g. `.../pokemon/sv6a_ja-76/large` for a Japanese print vs
-  `.../pokemon/sv10-s3/large`, no `_ja`, for an English one), so the tool
-  reads that off each card's tile image. Cards where this can't be read
-  (no matching image URL — e.g. non-Pokémon games, or a card with no
-  image) fall back to the `--language` flag.
-- **Purchase Price** is rarecandy.com's current market value for the card,
-  not necessarily what you actually paid for it. It's quoted in USD unless
+- **Language** is each card's print language as rarecandy.com lists it.
+  When scraping, it's read from the card's tile image instead:
+  rarecandy.com's card images are scrydex.com URLs that mark non-English
+  prints with a language code right before the card number (e.g.
+  `.../pokemon/sv6a_ja-76/large` for a Japanese print vs
+  `.../pokemon/sv10-s3/large`, no `_ja`, for an English one). Cards where
+  neither works (e.g. a card with no image) fall back to the `--language`
+  flag.
+- **Purchase Price** is rarecandy.com's current market value for the
+  card's copies (its price times the quantity, as the grid shows it), not
+  what you actually paid for them. MEGA Dream ex finish rows (see above)
+  give their finish's price for one copy instead. It's quoted in USD unless
   `--currency` is given, in which case it's converted (see above); the
   column itself never states which currency it's in, so match whatever
   your import target expects.
@@ -138,9 +156,9 @@ Notes on specific columns:
   else's rows leave **Notes** blank.
 - **Purchase Date**, **Grading Company**, **Grade**, and **Promo Info**
   are always left blank — this data isn't shown anywhere the tool reads.
-- **Rarity** is the raw single-letter code rarecandy.com uses (e.g. `C`,
-  `U`, `R`, `D`, `A`, `S`, `M`) rather than an expanded name like "Ultra
-  Rare", since the exact mapping isn't confirmed.
+- **Rarity** is rarecandy.com's short code for the card's rarity (e.g. `C`,
+  `U`, `R`, `AR`, `SAR`): the initials of the rarity's name, as the grid
+  shows it ("Special Art Rare" is `SAR`).
 - Each row represents one unique card/variant; duplicates are represented
   via the **Quantity** column rather than repeated rows.
 
@@ -163,6 +181,13 @@ out of the DOM. Once that was proven out by hand, Claude turned it into
 this standalone script (swapping the interactive browser session for
 Puppeteer-driven headless Chrome) so it could be run repeatedly from the
 command line instead of walked through manually each time.
+
+In December 2026 the API won after all: logging the requests a card page
+makes turned up `SearchPortfolioItems`, which lists every owned copy with
+its finish for any public profile, and the grid's own
+`UserPortfolioProducts` answers the same way. Reading those replaced
+scrolling the grid and opening each MEGA Dream ex card's page, which kept
+breaking whenever the site changed, and scraping stayed as the fallback.
 
 An earlier Python-based implementation of this same idea lived in this
 repo first but didn't work reliably; it was deleted and replaced with

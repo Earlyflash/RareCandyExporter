@@ -11,16 +11,18 @@ const readline = require('readline');
 // currently sells common/uncommon cards in multiple print finishes (Normal,
 // Energy Reverse Holofoil, and a card-specific "<Something> Ball Reverse
 // Holofoil"). The portfolio grid collapses all of a card's owned copies —
-// regardless of finish — into a single tile with just a summed quantity, so
-// that breakdown has to be fetched per-card from the card's own detail page
-// instead. Only cards #1-193 are the base set; #194+ are SAR/S/etc. chase
-// cards that only ever exist in one finish, so they're skipped.
+// regardless of finish — into a single tile with just a summed quantity.
+// The site's API (see fetchPortfolio) lists every finish anyway; when
+// the export falls back to scraping the grid, that breakdown has to be read
+// per card from each card's own page instead. Only cards #1-193 are the base
+// set; #194+ are SAR/S/etc. chase cards that only ever exist in one finish,
+// so they're left as one row each.
 const M2A_SET_HREF_SEGMENT = '/pokemon/sets/mega-dream-ex/';
 const M2A_BASE_SET_MAX_NUMBER = 193;
 
 function printUsageAndExit(code) {
   console.error(
-    'Usage: node export.js <profile-name-or-url> <output.csv> [--language <lang>] [--currency <code>] [--headful] [--m2a-variants] [--cookies <file>]\n' +
+    'Usage: node export.js <profile-name-or-url> <output.csv> [--language <lang>] [--currency <code>] [--headful] [--m2a-variants] [--cookies <file>] [--scrape]\n' +
     '\n' +
     'Examples:\n' +
     '  node export.js Earlyflash earlyflash.csv\n' +
@@ -41,12 +43,16 @@ function printUsageAndExit(code) {
     'profile with a mix of English and Japanese cards is exported correctly\n' +
     'without needing this flag at all.\n' +
     '\n' +
-    '--m2a-variants (optional, off by default) enriches MEGA Dream ex (M2a)\n' +
-    'cards #1-193 with their per-variant finish (Normal / Energy Reverse\n' +
-    'Holofoil / Ball Reverse Holofoil) by visiting each owned card\'s page.\n' +
-    'That requires being signed in to rarecandy.com as the profile owner —\n' +
-    'combine with --headful the first time to log in interactively; the\n' +
-    'session is then cached in the --cookies file for subsequent runs.\n'
+    '--m2a-variants (optional, off by default) splits MEGA Dream ex (M2a)\n' +
+    'cards #1-193 into a row per owned finish (Normal / Energy Reverse\n' +
+    'Holofoil / Ball Reverse Holofoil). The portfolio is read from\n' +
+    'rarecandy.com\'s API, which needs no login. If that fails, the page is\n' +
+    'scraped in a browser instead, and the finishes are then read from each\n' +
+    'card\'s page, which needs a login: sign in once with\n' +
+    '--scrape --m2a-variants --headful; the session is cached in the --cookies\n' +
+    'file and renewed on every --m2a-variants run.\n' +
+    '\n' +
+    '--scrape (optional) skips the API and scrapes the page in a browser.\n'
   );
   process.exit(code);
 }
@@ -54,7 +60,7 @@ function printUsageAndExit(code) {
 function parseArgs(argv) {
   const args = argv.slice(2);
   const positional = [];
-  const flags = { language: 'Japanese', currency: 'USD', headful: false, m2aVariants: false, cookiesFile: '.rarecandy-session.json' };
+  const flags = { language: 'Japanese', currency: 'USD', headful: false, m2aVariants: false, cookiesFile: '.rarecandy-session.json', scrape: false };
 
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
@@ -66,6 +72,8 @@ function parseArgs(argv) {
       flags.headful = true;
     } else if (a === '--m2a-variants') {
       flags.m2aVariants = true;
+    } else if (a === '--scrape') {
+      flags.scrape = true;
     } else if (a === '--cookies') {
       flags.cookiesFile = args[++i];
     } else if (a === '--help' || a === '-h') {
@@ -702,6 +710,202 @@ function toPulseTcgCsv(rows, fallbackLanguage) {
   return lines.join('\n') + '\n';
 }
 
+// rarecandy.com's own pages get a profile's portfolio from this GraphQL API,
+// which answers for any public profile by username with no login. Two of
+// its queries make the export (found December 2026):
+// - UserPortfolioProducts, which the portfolio grid shows: one result per
+//   card, with its total quantity and the price on its tile.
+// - SearchPortfolioItems, which a card page's "In Your Collection" panel
+//   shows: one result per card, finish and condition. That's the finish
+//   breakdown the grid hides (see M2A_SET_HREF_SEGMENT), for every card at
+//   once.
+// Each card's items have to add up to its quantity, which also shows that
+// neither list lost or doubled anything between its pages.
+const GRAPHQL_URL = 'https://graph.rarecandy.com/graphql';
+const API_TRIES = 3;
+const API_RETRY_WAIT_MS = 15000;
+const SERVER_BUSY = /deadline exceeded|timed? ?out|unavailable|too many requests|connection reset|\b50[234]\b/i;
+// How to load the lists, in turn until they load and add up. They come in
+// numbered pages, so an order that changes while they load (prices do
+// overnight) can move results between pages: ask for orders that don't
+// depend on price. Pages of 100 cards time out on the API's side ("context
+// deadline exceeded" on page 14 of 15, every time, 2026-12-18); 50 load.
+const API_ATTEMPTS = [
+  { sort: 'setSortOrder:asc', pageSize: 50 },
+  { sort: 'name:asc', pageSize: 25 },
+];
+const PORTFOLIO_PRODUCTS_QUERY = `query UserPortfolioProducts($input: UserProfileV2Input!, $filter: PortfolioProductsFilter) {
+  userProfile: userProfileV2(input: $input) {
+    portfolio {
+      products(filter: $filter) {
+        results {
+          id name slug displayPrice quantityOwned
+          ... on CardProductV2 { number rarity { label } set { name slug brand { slug } } }
+          language { name }
+        }
+        paginationInfo { totalCount lastKey }
+      }
+    }
+  }
+}`;
+const PORTFOLIO_ITEMS_QUERY = `query SearchPortfolioItems($filter: SearchPortfolioItemsFilter) {
+  searchPortfolioItems(filter: $filter) {
+    results { id productId graderKey graderName grade variantName quantity price }
+    paginationInfo { totalCount lastKey }
+  }
+}`;
+
+// The username in a bare name or a profile URL (".../profile/<name>").
+function profileUsername(profileOrUrl) {
+  if (!/^https?:\/\//i.test(profileOrUrl)) return profileOrUrl;
+  const m = new URL(profileOrUrl).pathname.match(/\/profile\/([^/]+)/);
+  if (!m) throw new Error(`Can't find a username in ${profileOrUrl}.`);
+  return decodeURIComponent(m[1]);
+}
+
+// One GraphQL query's data, trying again after a pause if the API is busy
+// (429) or down.
+async function graphql(operationName, query, variables) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      const res = await fetch(GRAPHQL_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: 'https://rarecandy.com', Referer: 'https://rarecandy.com/' },
+        body: JSON.stringify({ operationName, query, variables }),
+        signal: AbortSignal.timeout(30000),
+      });
+      if (res.status === 429 || res.status >= 500) throw Object.assign(new Error(`HTTP ${res.status}`), { retry: true });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const body = await res.json();
+      if (body.errors && body.errors.length) {
+        const message = body.errors.map((e) => e.message).join('; ');
+        // The API's own backend timing out ("context deadline exceeded",
+        // 2026-12-18) is worth another try; anything else isn't.
+        throw Object.assign(new Error(message), { retry: SERVER_BUSY.test(message) });
+      }
+      if (!body.data) throw new Error('the reply had no data');
+      return body.data;
+    } catch (err) {
+      // TypeError is how fetch reports a network failure.
+      const retry = err.retry || err.name === 'TimeoutError' || err.name === 'TypeError';
+      if (!retry || attempt >= API_TRIES) throw err;
+      console.warn(`  ...the API didn't answer (${err.message}); trying again (try ${attempt + 1} of ${API_TRIES})`);
+      await new Promise((r) => setTimeout(r, API_RETRY_WAIT_MS));
+    }
+  }
+}
+
+// Every result of a paged list, each once. `page(lastKey)` returns one page.
+async function allPages(what, pageSize, page) {
+  const byId = new Map();
+  let lastKey = null;
+  let total = null;
+  let pages = 0;
+  do {
+    const p = await page(lastKey);
+    if (!p || !Array.isArray(p.results)) throw new Error(`the reply had no ${what}`);
+    total = p.paginationInfo.totalCount;
+    for (const r of p.results) if (!byId.has(r.id)) byId.set(r.id, r);
+    lastKey = p.paginationInfo.lastKey;
+    if (++pages > Math.ceil(total / pageSize) + 5) throw new Error(`the ${what} kept coming past ${total}`);
+  } while (lastKey);
+  return { results: [...byId.values()], total };
+}
+
+// The profile's cards (UserPortfolioProducts) and its items, one per card,
+// finish and condition (SearchPortfolioItems), loaded as `attempt` says
+// (see API_ATTEMPTS), checked against each other.
+async function fetchPortfolioOnce(username, { sort, pageSize }) {
+  const facets = [{ field: 'sortBy', values: [sort] }];
+  const products = await allPages('cards', pageSize, async (lastKey) => {
+    const data = await graphql('UserPortfolioProducts', PORTFOLIO_PRODUCTS_QUERY,
+      { input: { username }, filter: { pageSize, facets, lastKey } });
+    return data.userProfile && data.userProfile.portfolio && data.userProfile.portfolio.products;
+  });
+  const items = await allPages('portfolio items', pageSize, async (lastKey) => {
+    const filter = { username, pageSize, facets };
+    if (lastKey) filter.lastKey = lastKey;
+    return (await graphql('SearchPortfolioItems', PORTFOLIO_ITEMS_QUERY, { filter })).searchPortfolioItems;
+  });
+
+  const problems = [];
+  if (products.results.length === 0) throw new Error('the API listed no cards');
+  if (products.results.length !== products.total) problems.push(`${products.results.length} of ${products.total} cards came`);
+  if (items.results.length !== items.total) problems.push(`${items.results.length} of ${items.total} portfolio items came`);
+  const itemsOf = new Map(products.results.map((p) => [p.id, []]));
+  for (const it of items.results) {
+    if (!Number.isInteger(it.quantity) || it.quantity < 1) throw new Error(`the API listed an item with no quantity: ${JSON.stringify(it)}`);
+    if (itemsOf.has(it.productId)) itemsOf.get(it.productId).push(it);
+    else problems.push(`an item of card ${it.productId}, which isn't in the card list`);
+  }
+  for (const p of products.results) {
+    const sum = itemsOf.get(p.id).reduce((s, it) => s + it.quantity, 0);
+    if (sum !== p.quantityOwned) problems.push(`${p.name} has ${p.quantityOwned} cop${p.quantityOwned === 1 ? 'y' : 'ies'} but items for ${sum}`);
+  }
+  if (problems.length) {
+    const more = problems.length > 3 ? ` and ${problems.length - 3} more` : '';
+    throw Object.assign(new Error(`the API's lists don't add up: ${problems.slice(0, 3).join('; ')}${more}`), { retry: true });
+  }
+  return { products: products.results, itemsOf };
+}
+
+// fetchPortfolioOnce, the next way in API_ATTEMPTS while the lists don't
+// load or don't add up.
+async function fetchPortfolio(username) {
+  for (let i = 0; ; i++) {
+    try {
+      return await fetchPortfolioOnce(username, API_ATTEMPTS[i]);
+    } catch (err) {
+      if (!err.retry || i + 1 >= API_ATTEMPTS.length) throw err;
+      const next = API_ATTEMPTS[i + 1];
+      console.warn(`  ...${err.message}; loading them again sorted by ${next.sort}, ${next.pageSize} a page`);
+    }
+  }
+}
+
+// The grid's rarity code for the API's rarity name: its words' initials
+// ("Special Art Rare" -> "SAR", "Trainer Gallery Rare Holo" -> "TGRH").
+function rarityCode(label) {
+  return (label || '').split(/\s+/).filter(Boolean).map((w) => w[0].toUpperCase()).join('');
+}
+
+function formatPrice(n) {
+  return typeof n === 'number' && Number.isFinite(n) ? n.toFixed(2) : '';
+}
+
+// CSV rows from the API's cards, the same as the grid scrape gives: one row
+// per card, with its quantity and the price on its tile, which is the card's
+// price times the quantity (as 2026-12-17's grid showed for 1226 of its
+// 1252 priced cards; the rest were mostly prices that had moved since).
+// With `m2aVariants`, MEGA Dream ex #1-193 instead get a row per finish and
+// condition, priced each, as the card pages give them (see
+// enrichM2aVariants).
+function rowsFromPortfolio({ products, itemsOf }, { m2aVariants }) {
+  return products.flatMap((p) => {
+    const set = p.set || {};
+    const base = {
+      // The API's name ends with the number ("Pikachu #025/193"); the grid's doesn't.
+      name: p.number && p.name.endsWith(` #${p.number}`) ? p.name.slice(0, -` #${p.number}`.length) : p.name,
+      setName: set.name || '',
+      cardNumber: (p.number || '').split('/')[0].trim(),
+      rarity: rarityCode(p.rarity && p.rarity.label),
+      language: (p.language && p.language.name) || null,
+      href: set.slug ? `/${(set.brand && set.brand.slug) || 'pokemon'}/sets/${set.slug}/${p.slug}/${p.id}` : null,
+    };
+    if (!(m2aVariants && isM2aBaseSetCard(base))) {
+      const price = typeof p.displayPrice === 'number' ? p.displayPrice * p.quantityOwned : null;
+      return [{ ...base, quantity: String(p.quantityOwned), price: formatPrice(price) }];
+    }
+    return itemsOf.get(p.id).map((it) => ({
+      ...base,
+      quantity: String(it.quantity),
+      price: formatPrice(it.price),
+      finish: it.variantName || '',
+      condition: it.graderKey && it.graderKey !== 'RAW' ? `${it.graderName || it.graderKey} ${it.grade}` : it.grade,
+    }));
+  });
+}
+
 // The orders to load the grid in: the site's own (owned value, high to low)
 // first, then others if cards are missing from it. The grid is fetched as
 // numbered pages of 25, so when the order shifts between pages (e.g. while
@@ -851,10 +1055,27 @@ function checkTotal(rows, declaredTotal) {
   return summedQty;
 }
 
-async function main() {
-  const { profileOrUrl, outCsv, language, currency, headful, m2aVariants, cookiesFile } = parseArgs(process.argv);
-  const url = buildPortfolioUrl(profileOrUrl);
+// Reads the portfolio from the API (see fetchPortfolio): no browser,
+// and no login even for the MEGA Dream ex finishes. With a saved login, it's
+// still renewed (see renewLogin), so it's there if scrapeRows is needed.
+async function apiRows({ profileOrUrl, m2aVariants, cookiesFile }) {
+  const username = profileUsername(profileOrUrl);
+  console.log(`Fetching portfolio from rarecandy.com's API: ${username}`);
+  const rows = rowsFromPortfolio(await fetchPortfolio(username), { m2aVariants });
+  if (m2aVariants) {
+    const m2a = new Set(rows.filter(isM2aBaseSetCard).map((r) => r.href)).size;
+    console.log(`Found ${m2a} MEGA Dream ex (M2a) base-set card(s), with their finishes.`);
+    const cookiesPath = path.resolve(process.cwd(), cookiesFile);
+    const saved = loadCookiesFile(cookiesPath);
+    if (saved) await renewLogin(saved, cookiesPath);
+  }
+  return { rows, summedQty: rows.reduce((s, r) => s + (parseInt(r.quantity, 10) || 0), 0) };
+}
 
+// Reads the portfolio by scrolling its page in a browser and, with
+// m2aVariants, each MEGA Dream ex card's page signed in as the profile's
+// owner: how it was done before the API, kept for when that fails.
+async function scrapeRows({ url, headful, m2aVariants, cookiesFile }) {
   console.log(`Fetching portfolio: ${url}`);
 
   const { default: puppeteer } = await import('puppeteer');
@@ -907,23 +1128,39 @@ async function main() {
       }
     }
 
-    const summedQty = checkTotal(rows, declaredTotal);
-
-    if (currency !== 'USD') {
-      console.log(`Converting Purchase Price from USD to ${currency}...`);
-      const rate = await fetchExchangeRate(currency);
-      console.log(`  ...using rate 1 USD = ${rate} ${currency}`);
-      rows = convertRowsCurrency(rows, rate);
-    }
-
-    const csv = toPulseTcgCsv(rows, language);
-    const outPath = path.resolve(process.cwd(), outCsv);
-    fs.writeFileSync(outPath, csv);
-
-    console.log(`Wrote ${rows.length} unique card rows (${summedQty} total cards) to ${outPath}`);
+    return { rows, summedQty: checkTotal(rows, declaredTotal) };
   } finally {
     await browser.close();
   }
+}
+
+async function main() {
+  const { profileOrUrl, outCsv, language, currency, headful, m2aVariants, cookiesFile, scrape } = parseArgs(process.argv);
+  const url = buildPortfolioUrl(profileOrUrl);
+
+  let result = null;
+  if (!scrape) {
+    try {
+      result = await apiRows({ profileOrUrl, m2aVariants, cookiesFile });
+    } catch (err) {
+      console.warn(`Reading the portfolio from rarecandy.com's API failed (${err.message}); scraping its page instead.`);
+    }
+  }
+  if (!result) result = await scrapeRows({ url, headful, m2aVariants, cookiesFile });
+  let { rows } = result;
+
+  if (currency !== 'USD') {
+    console.log(`Converting Purchase Price from USD to ${currency}...`);
+    const rate = await fetchExchangeRate(currency);
+    console.log(`  ...using rate 1 USD = ${rate} ${currency}`);
+    rows = convertRowsCurrency(rows, rate);
+  }
+
+  const csv = toPulseTcgCsv(rows, language);
+  const outPath = path.resolve(process.cwd(), outCsv);
+  fs.writeFileSync(outPath, csv);
+
+  console.log(`Wrote ${rows.length} unique card rows (${result.summedQty} total cards) to ${outPath}`);
 }
 
 main().catch((err) => {
